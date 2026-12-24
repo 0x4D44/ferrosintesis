@@ -1533,11 +1533,12 @@ impl BusGlue {
 
 struct Strip {
     program: u8,
-    kit: drums::Kit,    // channel-10 kit version; V3 by default
-    alt_bank: bool,     // CC0 != 0 selects the alt orchestral voicings (altbank::make)
-    alt_bank_value: u8, // raw CC0 value: 0 default, 1 legacy alt, 2 GM19 cathedral organ
-    xg_drum: bool,      // CC0 == 127: XG drum-kit bank — route this channel to the drum path
-    gs_drum: bool,      // GS "Use for Rhythm Part" SysEx — same routing, separate origin
+    kit: drums::Kit,     // channel-10 kit version; V3 by default
+    next_bank: (u8, u8), // CC0 and CC32 as last sent; the next Program Change applies them
+    alt_bank: bool,      // CC0 != 0 selects the alt orchestral voicings (altbank::make)
+    alt_bank_value: u8,  // raw CC0 value: 0 default, 1 legacy alt, 2 GM19 cathedral organ
+    xg_drum: bool,       // CC0 == 127: XG drum-kit bank — route this channel to the drum path
+    gs_drum: bool,       // GS "Use for Rhythm Part" SysEx — same routing, separate origin
     // (a GS rhythm part still sends CC0=0, so it cannot share xg_drum)
     volume: f32, // CC7 as amplitude (squared curve); slewed current value
     pan: f32,    // 0..1; slewed current value
@@ -1684,6 +1685,7 @@ impl Strip {
         Strip {
             program: 0,
             kit: drums::Kit::V3,
+            next_bank: (0, 0),
             alt_bank: false,
             alt_bank_value: 0,
             xg_drum: false,
@@ -3038,39 +3040,7 @@ impl EngineCore {
         let v = val as f32 / 127.0;
         match num {
             0 => {
-                // XG: bank MSB 127 selects a drum kit on this channel — route it to
-                // the drum path, not the alt orchestral bank. Every other value keeps
-                // the existing bank behavior (1/2 = alt voicings, 0 = default), so a
-                // channel that never sends 127 is byte-identical to before.
-                if val == 127 {
-                    s.xg_drum = true;
-                    s.alt_bank = false;
-                    s.alt_bank_value = 0;
-                } else {
-                    s.xg_drum = false;
-                    s.alt_bank = val != 0; // CC0 bank select: non-zero = alt voicings
-                    s.alt_bank_value = val; // raw value: 1 = legacy alt, 2 = GM19 cathedral organ
-                }
-                // The bank selects the driven cabinet's fine-structure depth
-                // (MICRO_CAB_LEAD_DEPTH), so a CC0 that arrives AFTER the
-                // program change must rebuild the insert — our albums order
-                // bank-select first, but a foreign GM file need not.
-                //
-                // Routed through the shared derivation since MM-BUG-CRUCIBLE-00030.
-                // This arm used to apply `fx_profile` unconditionally, so CC0 = 127 —
-                // which DECLARES the channel a drum part on the line above — went on to
-                // give it a melodic program's chorus/delay defaults and, for programs
-                // 29/30, a guitar amp insert. That is the same defect as the GS side,
-                // in the opposite direction.
-                //
-                // Byte-identical for every non-127 bank select, which is all the
-                // catalog sends: for a melodic channel the shared path computes the
-                // same `fx_profile(program, alt_bank_value)` under the same
-                // `*_authored` guards, and its drive predicate
-                // `(d.program, d.alt) != (program, alt_bank)` agrees with the old
-                // `d.alt != alt_bank` because `drive` is only ever built from
-                // `s.program`, so `d.program == s.program` always holds here.
-                self.rederive_routing_derived_state(ch);
+                s.next_bank.0 = val; // takes effect at the next Program Change
             }
             1 => {
                 s.mod_target = v;
@@ -3144,7 +3114,7 @@ impl EngineCore {
                 s.expr_target = v * v;
                 s.expr_authored = true;
             }
-            32 => s.bank_lsb = val, // XG bank-select LSB: selects a variation voice at note-on
+            32 => s.next_bank.1 = val, // takes effect at the next Program Change
             64 => {
                 s.sustain = val >= 64;
                 if !s.sustain {
@@ -3273,7 +3243,17 @@ impl EngineCore {
     }
 
     fn program_change(&mut self, ch: u8, prog: u8) {
-        self.strips[ch as usize].program = prog;
+        let s = &mut self.strips[ch as usize];
+        s.program = prog;
+        // Bank Select changes nothing by itself (MIDI 1.0 detailed specification,
+        // Bank Select): the bank it chose starts here.
+        let (msb, lsb) = s.next_bank;
+        // XG: bank MSB 127 selects a drum kit on this channel — route it to the
+        // drum path, not the alt orchestral bank.
+        s.xg_drum = msb == 127;
+        s.alt_bank_value = if s.xg_drum { 0 } else { msb };
+        s.alt_bank = s.alt_bank_value != 0;
+        s.bank_lsb = lsb;
         self.rederive_routing_derived_state(ch);
     }
 
@@ -5497,18 +5477,18 @@ mod tests {
             ),
             (
                 "mandolin -> steel guitar (CC32 96 -> 0)",
-                vec![EvKind::Prog { ch: 0, prog: 25 }, cc(0, 32, 96)],
+                vec![cc(0, 32, 96), EvKind::Prog { ch: 0, prog: 25 }],
                 vec![cc(0, 32, 0), EvKind::Prog { ch: 0, prog: 25 }],
             ),
             (
                 "alt bank 1 -> alt bank 2 (both CC0 nonzero, on a plucked program)",
-                vec![EvKind::Prog { ch: 0, prog: 25 }, cc(0, 0, 1)],
-                vec![cc(0, 0, 2)],
+                vec![cc(0, 0, 1), EvKind::Prog { ch: 0, prog: 25 }],
+                vec![cc(0, 0, 2), EvKind::Prog { ch: 0, prog: 25 }],
             ),
             (
                 "melodic -> XG drum part (CC0 -> 127)",
                 vec![EvKind::Prog { ch: 0, prog: 25 }, cc(0, 0, 0)],
-                vec![cc(0, 0, 127)],
+                vec![cc(0, 0, 127), EvKind::Prog { ch: 0, prog: 25 }],
             ),
         ];
 
@@ -5542,11 +5522,12 @@ mod tests {
 
         // Positive control: no routing change, so TREM1 still re-picks the voice.
         let mut core = EngineCore::new(opts());
-        core.handle_event(EvKind::Prog { ch: 0, prog: 25 });
         core.handle_event(cc(0, 32, 96));
+        core.handle_event(EvKind::Prog { ch: 0, prog: 25 });
         core.note_on(0, KEY, 100);
         core.now += ioi;
         core.handle_event(cc(0, 32, 96)); // re-sent, same value
+        core.handle_event(EvKind::Prog { ch: 0, prog: 25 });
         core.note_on(0, KEY, 100);
         assert_eq!(
             core.active.len(),
@@ -5562,6 +5543,7 @@ mod tests {
         core.note_on(0, KEY, 100);
         core.now += ioi;
         core.handle_event(cc(0, 32, 96));
+        core.handle_event(EvKind::Prog { ch: 0, prog: 25 });
         core.note_on(0, KEY, 100);
         let spawned = core.active.last().expect("the new voice");
         assert_eq!(
@@ -5608,8 +5590,8 @@ mod tests {
         let gap = (0.400 * sr) as u64; // well outside it
         let cc = |num: u8, val: u8| EvKind::Cc { ch: 0, num, val };
         let mandolin = |core: &mut EngineCore| {
-            core.handle_event(EvKind::Prog { ch: 0, prog: 25 });
             core.handle_event(cc(32, 96));
+            core.handle_event(EvKind::Prog { ch: 0, prog: 25 });
         };
         // The take the newest voice is sounding.
         let sounding = |core: &EngineCore| {
@@ -5670,8 +5652,8 @@ mod tests {
             ("an undefined LSB variation", 7u8),
         ] {
             let mut core = EngineCore::new(opts());
-            core.handle_event(EvKind::Prog { ch: 0, prog: 25 });
             core.handle_event(cc(32, setup));
+            core.handle_event(EvKind::Prog { ch: 0, prog: 25 });
             for _ in 0..3 {
                 core.now += gap;
                 core.note_on(0, KEY, 100);
@@ -7747,12 +7729,46 @@ mod tests {
         }
     }
 
-    /// The bank is part of the driven insert's identity, so a CC0 that lands
-    /// AFTER the program change must rebuild it. Our albums order bank-select
-    /// first (`fix(albums): order bank select before program changes`), but a
-    /// foreign GM file need not, and the two orderings must agree.
+    /// Bank Select changes nothing by itself; the next Program Change applies it
+    /// (MIDI 1.0 detailed specification, Bank Select).
     #[test]
-    fn cc0_bank_select_reaches_the_driven_cabinet_in_either_order() {
+    fn bank_select_waits_for_the_next_program_change() {
+        let cc = |num, val| EvKind::Cc { ch: 0, num, val };
+        let mut core = EngineCore::new(CoreOptions {
+            sr: 44100.0,
+            wet: 0.0,
+            delay_s: 0.0,
+            samples: false,
+            solo: 0xFFFF,
+            gtr_symp_on: true,
+            drum_room_on: true,
+            sitar_symp_on: true,
+        });
+        let bank = |core: &EngineCore| {
+            let s = &core.strips[0];
+            (s.alt_bank_value, s.bank_lsb, s.xg_drum)
+        };
+        core.handle_event(EvKind::Prog { ch: 0, prog: 25 });
+        core.handle_event(cc(0, 2));
+        core.handle_event(cc(32, 96));
+        assert_eq!(bank(&core), (0, 0, false));
+        core.handle_event(EvKind::Prog { ch: 0, prog: 25 });
+        assert_eq!(bank(&core), (2, 96, false));
+        core.handle_event(cc(0, 127));
+        assert_eq!(bank(&core), (2, 96, false));
+        core.handle_event(EvKind::Prog { ch: 0, prog: 25 });
+        assert_eq!(bank(&core), (0, 96, true));
+        // The bank stays for later programs, and a reset of controllers keeps it.
+        core.handle_event(cc(0, 1));
+        core.handle_event(cc(121, 0));
+        core.handle_event(EvKind::Prog { ch: 0, prog: 29 });
+        assert_eq!(bank(&core), (1, 96, false));
+    }
+
+    /// The bank is part of the driven insert's identity, and it reaches the
+    /// insert only with a program change.
+    #[test]
+    fn cc0_bank_select_reaches_the_driven_cabinet_with_the_program() {
         let sr = 44100.0;
         let opts = test_opts(sr);
         let song = |bank_first: bool, bank: u8| {
@@ -7794,9 +7810,8 @@ mod tests {
 
         assert!(rms(&alt_first) > 1e-4, "the driven lead should sound");
         assert_eq!(
-            alt_first, alt_after,
-            "CC0 after the program change did not reach the driven cabinet — \
-             the insert was left on the default bank's ripple depth"
+            alt_after, default_bank,
+            "a CC0 with no program change after it reached the driven cabinet"
         );
         assert_ne!(
             alt_first, default_bank,
@@ -9311,6 +9326,7 @@ mod tests {
             num: 0,
             val: 1,
         });
+        core.handle_event(EvKind::Prog { ch: 0, prog: 29 });
         assert_eq!(
             core.strips[0].amp_params[AMP_DRIVE], 100,
             "CC0 reset an amp param"
@@ -9380,7 +9396,8 @@ mod tests {
             ch: 0,
             num: 0,
             val: 1,
-        }); // bank change -> rebuild
+        });
+        core.handle_event(EvKind::Prog { ch: 0, prog: 29 }); // bank change -> rebuild
         let g1 = core.strips[0].drive.as_ref().unwrap().g1;
         let neutral_g1 = Drive::new(29, true, sr).g1;
         assert!(
@@ -10506,14 +10523,12 @@ mod tests {
     fn bagpipe_song(key: u8, secs: f64, bank: Option<u8>) -> Song {
         let mut ev = vec![(0.0, EvKind::Prog { ch: 0, prog: 109 })];
         if let Some(v) = bank {
-            ev.push((
-                0.0,
-                EvKind::Cc {
-                    ch: 0,
-                    num: 0,
-                    val: v,
-                },
-            ));
+            let cc = EvKind::Cc {
+                ch: 0,
+                num: 0,
+                val: v,
+            };
+            ev.insert(0, (0.0, cc));
         }
         ev.push((
             0.05,
@@ -13794,14 +13809,12 @@ mod tests {
         let song = |lsb: Option<u8>, prog: u8| {
             let mut ev = vec![(0.0, EvKind::Prog { ch: 0, prog })];
             if let Some(v) = lsb {
-                ev.push((
-                    0.0,
-                    EvKind::Cc {
-                        ch: 0,
-                        num: 32,
-                        val: v,
-                    },
-                ));
+                let cc = EvKind::Cc {
+                    ch: 0,
+                    num: 32,
+                    val: v,
+                };
+                ev.insert(0, (0.0, cc));
             }
             ev.push((
                 0.05,
@@ -13848,14 +13861,12 @@ mod tests {
         let song = |lsb: Option<u8>, prog: u8, key: u8| {
             let mut ev = vec![(0.0, EvKind::Prog { ch: 0, prog })];
             if let Some(v) = lsb {
-                ev.push((
-                    0.0,
-                    EvKind::Cc {
-                        ch: 0,
-                        num: 32,
-                        val: v,
-                    },
-                ));
+                let cc = EvKind::Cc {
+                    ch: 0,
+                    num: 32,
+                    val: v,
+                };
+                ev.insert(0, (0.0, cc));
             }
             ev.push((
                 0.05,
@@ -13908,7 +13919,6 @@ mod tests {
         let key = 69u8; // A4 = 440 Hz, an in-tune open-string zone
         let f0 = key_freq(key);
         let ev = vec![
-            (0.0, EvKind::Prog { ch: 0, prog: 25 }),
             (
                 0.0,
                 EvKind::Cc {
@@ -13917,6 +13927,7 @@ mod tests {
                     val: 96,
                 },
             ),
+            (0.0, EvKind::Prog { ch: 0, prog: 25 }),
             (
                 0.05,
                 EvKind::NoteOn {
@@ -14731,6 +14742,7 @@ mod tests {
                         val: u8::from(!first_alt),
                     },
                 ));
+                events.push((0.30, EvKind::Prog { ch: 0, prog: 19 }));
             }
             events.push((
                 0.35,

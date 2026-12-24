@@ -3069,7 +3069,11 @@ impl EngineCore {
                         (s.data_msb, val)
                     };
                     match (s.rpn_msb, s.rpn_lsb) {
-                        (0, 0) => s.bend_range = msb.clamp(1, 24) as f32 + lsb as f32 / 100.0,
+                        // Semitones, then cents: a CC38 refines the range in force.
+                        (0, 0) if num == 6 => s.bend_range = f32::from(val),
+                        (0, 0) => {
+                            s.bend_range = s.bend_range.trunc() + f32::from(val.min(99)) / 100.0;
+                        }
                         (0, 1) => {
                             let raw = ((msb as i32) << 7 | lsb as i32) - 8192;
                             let cents = raw as f32 * (100.0 / 8192.0);
@@ -6685,10 +6689,10 @@ mod tests {
 
         // Select an NRPN (no intervening RPN-Null) then send Data-Entry. The NRPN
         // select must have parked the RPN latch, so this CC6 is inert — it must
-        // NOT be re-interpreted as the bend range (which would clamp to 24).
+        // NOT be re-interpreted as the bend range.
         core.handle_event(cc(99, 1)); // NRPN MSB
         core.handle_event(cc(98, 8)); // NRPN LSB
-        core.handle_event(cc(6, 80)); // would set bend range 24 without the guard
+        core.handle_event(cc(6, 80)); // would set bend range 80 without the guard
 
         assert_eq!(
             core.strips[0].bend_range, 2.0,
@@ -9436,7 +9440,7 @@ mod tests {
         core.handle_event(cc(100, 0));
         core.handle_event(cc(38, 0)); // LSB-only Data Entry
         assert_ne!(
-            core.strips[0].bend_range, 24.0,
+            core.strips[0].bend_range, 100.0,
             "amp NRPN Data Entry leaked into the RPN bend range (KILN-00034 direction A)"
         );
 
@@ -9448,7 +9452,7 @@ mod tests {
         core.handle_event(cc(100, 0));
         core.handle_event(cc(38, 0));
         assert_ne!(
-            core.strips[0].bend_range, 24.0,
+            core.strips[0].bend_range, 100.0,
             "null-selector Data Entry leaked into the RPN bend range (KILN-00034 null path)"
         );
 
@@ -11813,6 +11817,19 @@ mod tests {
         // range 2 -> +1 semitone (~466 Hz); range 12 -> +6 semitones (~622 Hz)
         assert!((narrow - 466.2).abs() < 12.0, "narrow bend: {narrow} Hz");
         assert!((wide - 622.3).abs() < 20.0, "wide bend: {wide} Hz");
+        // range 0 semitones and 50 cents, full wheel -> +50 cents (~453 Hz)
+        let cents = render_freq(
+            vec![
+                (0.01, cc(101, 0)),
+                (0.01, cc(100, 0)),
+                (0.01, cc(6, 0)),
+                (0.01, cc(38, 50)),
+                (0.04, EvKind::Bend { ch: 0, semis: 2.0 }),
+            ],
+            win,
+            (430.0, 510.0),
+        );
+        assert!((cents - 452.9).abs() < 3.0, "50-cent bend: {cents} Hz");
         // fine tune: RPN 1, +50 cents (MSB 96, LSB 0) with no wheel
         let plain = render_freq(vec![], win, (410.0, 475.0));
         let fine = render_freq(

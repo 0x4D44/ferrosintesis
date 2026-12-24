@@ -4,7 +4,7 @@
 //! CC11 expression, CC1 mod-wheel vibrato / Leslie ramp, CC64 sustain and
 //! CC66 sostenuto pedals, CC67 una corda, CC5/CC65/CC84 portamento, CC70 choir
 //! vowel morph, CC2 breath, channel and polyphonic aftertouch,
-//! RPN 0/1 bend range and fine tune,
+//! RPN 0/1/2 bend range, fine and coarse tune,
 //! CC10 pan with a Haas micro-delay for real width, CC91 reverb send) and
 //! three global buses: a hall reverb, a stereo chorus (ensembles breathe),
 //! and a tempo-derived ping-pong echo (the classic delayed-lead sound).
@@ -1561,6 +1561,7 @@ struct Strip {
     bend_wheel: f32, // last wheel position in ±2-normalised semitones
     bend_range: f32, // RPN 0: bend range in semitones (GM default 2)
     fine: f32,       // RPN 1: fine tune as a frequency multiplier
+    coarse: f32,     // RPN 2: coarse tune in semitones
     rpn_msb: u8,     // CC101/CC100 select; 127/127 = null
     rpn_lsb: u8,
     data_msb: u8, // last CC6 under the RPN latch, so CC38 can refine it
@@ -1655,6 +1656,13 @@ struct Strip {
 }
 
 impl Strip {
+    /// The channel's pitch multiplier, after the wheel, its range or a tuning changed.
+    fn retune(&mut self) -> f32 {
+        let semitones = self.bend_wheel * (self.bend_range * 0.5) + self.coarse;
+        self.bend = 2f32.powf(semitones / 12.0) * self.fine;
+        self.bend
+    }
+
     /// Drum-room send for this channel. An unauthored CC91 takes the exact
     /// historical constant; once authored, CC91 owns the full dry-to-room
     /// range just as it owns the shared-hall send.
@@ -1707,6 +1715,7 @@ impl Strip {
             bend_wheel: 0.0,
             bend_range: 2.0,
             fine: 1.0,
+            coarse: 0.0,
             rpn_msb: 127,
             rpn_lsb: 127,
             data_msb: 0,
@@ -3079,11 +3088,11 @@ impl EngineCore {
                             let cents = raw as f32 * (100.0 / 8192.0);
                             s.fine = 2f32.powf(cents / 1200.0);
                         }
+                        (0, 2) if num == 6 => s.coarse = f32::from(val) - 64.0,
                         _ => {}
                     }
-                    if matches!((s.rpn_msb, s.rpn_lsb), (0, 0) | (0, 1)) {
-                        s.bend = 2f32.powf(s.bend_wheel * (s.bend_range * 0.5) / 12.0) * s.fine;
-                        let mult = s.bend;
+                    if matches!((s.rpn_msb, s.rpn_lsb), (0, 0..=2)) {
+                        let mult = s.retune();
                         for a in self.active.iter_mut().filter(|a| a.ch == ch) {
                             a.voice.set_pitch(mult);
                         }
@@ -3239,8 +3248,7 @@ impl EngineCore {
     fn bend(&mut self, ch: u8, semis: f32) {
         let s = &mut self.strips[ch as usize];
         s.bend_wheel = semis;
-        let mult = 2f32.powf(semis * (s.bend_range * 0.5) / 12.0) * s.fine;
-        s.bend = mult;
+        let mult = s.retune();
         for a in self.active.iter_mut().filter(|a| a.ch == ch) {
             a.voice.set_pitch(mult);
         }
@@ -3431,10 +3439,10 @@ impl EngineCore {
         let ci = ch as usize;
         let s = &mut self.strips[ci];
         // Pitch bend returns to CENTRE — which is the channel's fine tuning, not
-        // 1.0. `fine` (RPN 0,1) and `bend_range` (RPN 0,0) are RPN-set values and
+        // 1.0. The tuning (RPN 0,1 and 0,2) and `bend_range` (RPN 0,0) are RPN-set and
         // survive, so a later bend still spans the range the file asked for.
         s.bend_wheel = 0.0;
-        s.bend = s.fine;
+        s.retune();
         s.rpn_msb = 127;
         s.rpn_lsb = 127;
         s.data_msb = 0;
@@ -11842,6 +11850,15 @@ mod tests {
             (ratio - 2f32.powf(50.0 / 1200.0)).abs() < 0.008,
             "fine-tune ratio {ratio} (plain {plain} -> fine {fine})"
         );
+        // coarse tune: RPN 2, 3 semitones up (67) and down (61)
+        for (val, hz) in [(67, 523.3), (61, 370.0)] {
+            let coarse = render_freq(
+                vec![(0.01, cc(101, 0)), (0.01, cc(100, 2)), (0.01, cc(6, val))],
+                win,
+                (hz * 0.9, hz * 1.1),
+            );
+            assert!((coarse - hz).abs() < 5.0, "coarse {val}: {coarse} Hz");
+        }
     }
 
     /// Req MM-REQ-KILN-00008: Modal and Organ voices must honour the

@@ -46,9 +46,13 @@ const CATHEDRAL_WET_SCALE: f32 = 1.30;
 const ORGAN_SWELL_KNEE: f32 = 0.25;
 const ORGAN_SWELL_GAMMA: f32 = 1.6;
 
-// CC74 brightness: a resonant 2-pole lowpass on the channel's dry path,
-// ahead of the bus sends, so the wah colours the reverb and echo too.
-// 0..127 maps exponentially WAH_MIN_HZ..WAH_MAX_HZ; 127 is a true bypass.
+// CC74 brightness, on the channel's dry path ahead of the bus sends, so it
+// colours the reverb and echo too. It is relative to the instrument (MIDI 1.0
+// detailed specification, Sound Controllers): 64 changes nothing. 0..64 maps
+// exponentially to a resonant 2-pole lowpass at WAH_MIN_HZ..WAH_MAX_HZ, and
+// 64..127 lifts everything above BRIGHT_HZ by 0..BRIGHT_MAX_DB.
+const BRIGHT_HZ: f32 = 3000.0;
+const BRIGHT_MAX_DB: f32 = 9.0;
 const WAH_MIN_HZ: f32 = 300.0;
 const WAH_MAX_HZ: f32 = 12000.0;
 const WAH_Q: f32 = 1.4;
@@ -1651,6 +1655,10 @@ struct Strip {
     wah_r: Option<Biquad>,
     cutoff: f32, // current wah cutoff Hz, slewed toward cutoff_target
     cutoff_target: f32,
+    // CC74 above 64: the dry, legacy, cathedral and ch-9 right-hand paths.
+    shelves: Option<[Biquad; 4]>,
+    bright: f32, // current lift in dB, slewed toward bright_target
+    bright_target: f32,
     haas: DelayLine,
     haas_delay: f32, // samples of far-side delay; 0 disables
 }
@@ -1776,6 +1784,9 @@ impl Strip {
             wah_r: None,
             cutoff: WAH_MAX_HZ,
             cutoff_target: WAH_MAX_HZ,
+            shelves: None,
+            bright: 0.0,
+            bright_target: 0.0,
             haas: DelayLine::new((0.006 * sr) as usize + 4),
             haas_delay: 0.0,
         }
@@ -3188,8 +3199,13 @@ impl EngineCore {
                 }
             }
             74 => {
-                s.cutoff_target = WAH_MIN_HZ * (WAH_MAX_HZ / WAH_MIN_HZ).powf(v);
-                if val < 127 && s.wah.is_none() {
+                let darker = f32::from(val.min(64)) / 64.0;
+                s.cutoff_target = WAH_MIN_HZ * (WAH_MAX_HZ / WAH_MIN_HZ).powf(darker);
+                s.bright_target = BRIGHT_MAX_DB * f32::from(val.max(64) - 64) / 63.0;
+                if val > 64 && s.shelves.is_none() {
+                    s.shelves = Some([Biquad::high_shelf(BRIGHT_HZ, 0.0, sr); 4]);
+                }
+                if val < 64 && s.wah.is_none() {
                     s.wah = Some(Biquad::lowpass(WAH_MAX_HZ, WAH_Q, sr));
                     s.wah_legacy = Some(Biquad::lowpass(WAH_MAX_HZ, WAH_Q, sr));
                     s.wah_cathedral = Some(Biquad::lowpass(WAH_MAX_HZ, WAH_Q, sr));
@@ -3969,6 +3985,20 @@ impl EngineCore {
                     *x = wah.process(*x);
                 }
             }
+            if let Some(shelves) = &mut strip.shelves {
+                strip.bright += self.wah_smooth * (strip.bright_target - strip.bright);
+                for shelf in shelves.iter_mut() {
+                    shelf.flush();
+                    shelf.retune_high_shelf(BRIGHT_HZ, strip.bright, sr);
+                }
+                // The kit's own path runs its pair in `render_and_mix_drums`.
+                let mut paths = [&mut buf[..n], &mut legacy[..n], &mut cathedral[..n]];
+                for (path, shelf) in paths.iter_mut().zip(shelves).skip(usize::from(ci == 9)) {
+                    for x in path.iter_mut() {
+                        *x = shelf.process(*x);
+                    }
+                }
+            }
             // CC7 volume / CC10 pan (prime-on-first-block): snap to the authored
             // target on the first block after authoring — reproducing MIDI
             // last-write-wins for a same-tick burst and the old instant set — then
@@ -4140,6 +4170,12 @@ impl EngineCore {
                 *x = wr.process(*x);
             }
         }
+        if let Some([left, _, _, right]) = &mut s9.shelves {
+            for (l, r) in self.drum_l[..n].iter_mut().zip(&mut self.drum_r[..n]) {
+                *l = left.process(*l);
+                *r = right.process(*r);
+            }
+        }
         let g9 = s9.volume * s9.expr * s9.at_gain * s9.breath * DRUM_FORWARD;
         if g9 >= 1e-6 {
             let rs = s9.reverb_send * 0.9;
@@ -4293,6 +4329,11 @@ impl EngineCore {
             {
                 for x in wah.debug_state() {
                     visit("strip CC74 filter", x);
+                }
+            }
+            for shelf in strip.shelves.iter().flatten() {
+                for x in shelf.debug_state() {
+                    visit("strip CC74 shelf", x);
                 }
             }
             for &x in strip.haas.debug_buf() {
@@ -11451,16 +11492,17 @@ mod tests {
         render(&test_song(events, 1.6), &test_opts(44100.0)).0
     }
 
-    /// CC74 = 20 must strip the top off a bright pluck; CC74 = 127 must be
-    /// a true bypass — bit-identical to a render with no filter in the path.
+    /// CC74 is relative to the instrument: 20 strips the top off a bright pluck,
+    /// 64 is bit-identical to a render without it, and 127 adds top.
     #[test]
     fn cc74_brightness_filter() {
         let sr = 44100.0;
         let dark = left(&render_pluck_with_cc74(Some(20)));
-        let open = render_pluck_with_cc74(Some(127));
+        let bright = left(&render_pluck_with_cc74(Some(127)));
+        let open = render_pluck_with_cc74(Some(64));
         let none = render_pluck_with_cc74(None);
-        assert!(open == none, "CC74=127 is not a true bypass");
-        // fraction of energy above 3 kHz — collapses with the cutoff ~535 Hz
+        assert!(open == none, "CC74=64 is not a true bypass");
+        // fraction of energy above 3 kHz — collapses with the cutoff ~950 Hz
         let hf_frac = |sig: &[f32]| {
             let mut hp = Biquad::highpass(3000.0, 0.7, sr);
             let (mut hf, mut total) = (0.0f64, 0.0f64);
@@ -11476,6 +11518,11 @@ mod tests {
         assert!(
             f_dark < 0.25 * f_open,
             "no darkening: dark {f_dark} vs open {f_open}"
+        );
+        let f_bright = hf_frac(&bright);
+        assert!(
+            f_bright > 2.0 * f_open,
+            "no brightening: bright {f_bright} vs open {f_open}"
         );
     }
 
@@ -12141,9 +12188,9 @@ mod tests {
                     EvKind::Cc {
                         ch: 0,
                         num: 74,
-                        val: 41,
+                        val: 21,
                     },
-                ), // cutoff ~990 Hz
+                ), // cutoff ~1 kHz
                 (
                     0.0,
                     EvKind::Cc {

@@ -551,6 +551,32 @@ impl Biquad {
         self.a2 = fresh.a2;
     }
 
+    /// Lift everything well above `freq` by `gain_db` (0 changes nothing).
+    pub fn high_shelf(freq: f32, gain_db: f32, sr: f32) -> Self {
+        let a = 10f32.powf(gain_db / 40.0);
+        let w = 2.0 * PI * (freq / sr).min(0.49);
+        let (sw, cw) = (w.sin(), w.cos());
+        let k = 2.0f32.sqrt() * a.sqrt() * sw; // 2·sqrt(A)·alpha at slope 1
+        Self::from_coeffs(
+            a * ((a + 1.0) + (a - 1.0) * cw + k),
+            -2.0 * a * ((a - 1.0) + (a + 1.0) * cw),
+            a * ((a + 1.0) + (a - 1.0) * cw - k),
+            (a + 1.0) - (a - 1.0) * cw + k,
+            2.0 * ((a - 1.0) - (a + 1.0) * cw),
+            (a + 1.0) - (a - 1.0) * cw - k,
+        )
+    }
+
+    /// Retune as a high shelf in place, preserving filter state (no clicks).
+    pub fn retune_high_shelf(&mut self, freq: f32, gain_db: f32, sr: f32) {
+        let fresh = Self::high_shelf(freq, gain_db, sr);
+        self.b0 = fresh.b0;
+        self.b1 = fresh.b1;
+        self.b2 = fresh.b2;
+        self.a1 = fresh.a1;
+        self.a2 = fresh.a2;
+    }
+
     pub fn highpass(freq: f32, q: f32, sr: f32) -> Self {
         let w = 2.0 * PI * (freq / sr).min(0.49);
         let (sw, cw) = (w.sin(), w.cos());

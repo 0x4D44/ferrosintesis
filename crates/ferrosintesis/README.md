@@ -131,7 +131,7 @@ The kalimba's lamella bank lives under GM 108, grouped with the Modal chromatic-
 | CC70 | vowel morph ("mm"–"ah" formant anchors) on choir 52–54; choir-pad 91 joins the same formant path once it authors this |
 | CC64, CC68 | sustain pedal; legato — a NoteOn while one note rings retunes the ringing voice (a hammer-on on guitars, a slur on bows and winds) instead of restarting it |
 | CC66, CC67 | sostenuto — notes sounding at pedal-down hold through it, later notes are unaffected; una corda softens the acoustic-piano strike (GM 0/1/3, velocity ×0.75) |
-| CC74, CC71 | resonant lowpass on the channel's dry path, ahead of the sends, so it colours the reverb and echo too; CC71 is its resonance (Q 0.7–8, default 1.4). Never sending either keeps the filter out of the circuit entirely, and a first CC74 of 127 never inserts it |
+| CC74, CC71 | brightness, relative to the instrument: 64 changes nothing, below it a resonant lowpass closes (12 kHz down to 300 Hz), above it everything over 3 kHz is lifted by up to 9 dB. On the channel's dry path, ahead of the sends, so it colours the reverb and echo too; CC71 is the lowpass's resonance (Q 0.7–8, default 1.4). Never sending either keeps the filters out of the circuit entirely |
 | CC7, CC11, CC10 | volume, smoothed expression, equal-power pan with a Haas micro-delay |
 | CC2 breath | a second expression lane with CC11's squared taper: scales the channel gain and, on brass, reeds and winds, opens the timbre with it |
 | CC91, CC93, CC94 | reverb, chorus and echo sends. Drums take CC91 like any channel; the kit's fixed drum-room reverb is a separate send that no controller moves |

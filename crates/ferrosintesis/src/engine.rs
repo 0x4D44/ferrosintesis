@@ -9447,8 +9447,8 @@ mod tests {
         core.handle_event(cc(101, 0)); // select RPN 0,0 — nulls the NRPN latch
         core.handle_event(cc(100, 0));
         core.handle_event(cc(38, 0)); // LSB-only Data Entry
-        assert_ne!(
-            core.strips[0].bend_range, 100.0,
+        assert_eq!(
+            core.strips[0].bend_range, 2.0,
             "amp NRPN Data Entry leaked into the RPN bend range (KILN-00034 direction A)"
         );
 
@@ -9459,8 +9459,8 @@ mod tests {
         core.handle_event(cc(101, 0));
         core.handle_event(cc(100, 0));
         core.handle_event(cc(38, 0));
-        assert_ne!(
-            core.strips[0].bend_range, 100.0,
+        assert_eq!(
+            core.strips[0].bend_range, 2.0,
             "null-selector Data Entry leaked into the RPN bend range (KILN-00034 null path)"
         );
 

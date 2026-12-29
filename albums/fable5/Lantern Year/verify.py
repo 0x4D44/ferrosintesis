@@ -162,20 +162,20 @@ def check_programs(module, sc):
 
 
 def check_bank_select_order(_module, sc):
-    """CC0 at a tick must precede Program Change at that same tick."""
+    """CC0 or CC32 at a tick must precede Program Change at that same tick."""
     fails = []
     for ch, events in sorted(sc.events.items()):
         by_tick: dict[int, dict[str, list[int]]] = {}
         for tick, priority, data in events:
             status = data[0] & 0xF0
-            kind = ("bank" if status == 0xB0 and data[1] == 0 else
+            kind = ("bank" if status == 0xB0 and data[1] in (0, 32) else
                     "program" if status == 0xC0 else None)
             if kind is not None:
                 by_tick.setdefault(tick, {"bank": [], "program": []})[kind].append(priority)
         for tick, priorities in by_tick.items():
             if (priorities["bank"] and priorities["program"] and
                     max(priorities["bank"]) >= min(priorities["program"])):
-                fails.append(f"ch{ch} tick {tick}: CC0 priority "
+                fails.append(f"ch{ch} tick {tick}: bank select priority "
                              f"{priorities['bank']} must precede Program Change "
                              f"priority {priorities['program']}")
     return _cap(fails)

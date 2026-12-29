@@ -147,7 +147,7 @@ class Score:
         self.events.setdefault(ch, []).append(
             (
                 tick(beat),
-                2,
+                0 if number in (0, 32) else 2,  # a bank select goes before its program
                 bytes([0xB0 | ch, int(clamp(number, 0, 127)), int(clamp(value, 0, 127))]),
             )
         )

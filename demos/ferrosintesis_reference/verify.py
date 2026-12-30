@@ -354,19 +354,17 @@ def check_coverage_alt(by_num) -> list[str]:
             return []
         sc = by_num[num][1]
         # an alt slot authors a non-zero CC0 (1 = the single legacy alt; 2 = the
-        # GM19 CathedralOrgan bank); the program active at that point is the alt
-        # program - the LATEST program change before the CC0 (a max over program
-        # NUMBERS only held for the ascending inline walk, and a STANDALONE_ALT
-        # tail slot re-authors a lower number after higher ones)
+        # GM19 CathedralOrgan bank); the next program change applies it, so that
+        # one names the alt program
         progs = program_events(sc, MELODIC_CH)
         for beat, val in cc_events(sc, MELODIC_CH, 0):
             if val != 0:
-                latest = max(
-                    ((b, p) for b, p in progs if b <= beat + 1e-6),
+                applied = min(
+                    ((b, p) for b, p in progs if b >= beat - 1e-6),
                     default=None,
                 )
-                if latest is not None:
-                    seen.add(latest[1])
+                if applied is not None:
+                    seen.add(applied[1])
     missing = set(pr.ALT_BANK) - seen
     if missing:
         fails.append(f"missing alt-bank voicings {sorted(missing)}")

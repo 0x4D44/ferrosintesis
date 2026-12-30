@@ -77,9 +77,9 @@ def emit_slot(sc: en.Score, slot: pr.Slot, t0: float) -> None:
     # wrong instrument. At the onset every label lands on its own voice.
     sc.marker(t0 + _ONSET, slot.label)
     slot_reset(sc, ch, t0 + _RESET_AT)
-    sc.program(ch, slot.program, t0 + _PROGRAM_AT)
     if slot.alt:
-        sc.cc(ch, 0, slot.alt_bank_value, t0 + _PROGRAM_AT + 0.02)  # select alt bank after the PC
+        sc.cc(ch, 0, slot.alt_bank_value, t0 + _PROGRAM_AT)  # the program change applies the bank
+    sc.program(ch, slot.program, t0 + _PROGRAM_AT)
     dry_sends(sc, ch, t0 + _SENDS_AT)
     vel = VEL[slot.gesture]
     root = _root(slot.register)

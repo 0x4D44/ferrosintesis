@@ -170,6 +170,12 @@ def check_organ_banks(sc: en.Score) -> list[str]:
     bad_prio = [(tk, ch, val, prio) for tk, prio, ch, val in ordered if prio != 0]
     if bad_prio:
         fails.append(f"CC0 must serialize at priority 0: {bad_prio}")
+    applied = {
+        (tk, ch) for ch, events in sc.events.items() for tk, _prio, data in events if (data[0] & 0xF0) == 0xC0
+    }
+    unapplied = [(tk, ch, val) for tk, _prio, ch, val in ordered if (tk, ch) not in applied]
+    if unapplied:
+        fails.append(f"CC0 without a program change to apply it: {unapplied}")
     return fails
 
 

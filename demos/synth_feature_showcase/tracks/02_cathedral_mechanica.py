@@ -54,9 +54,11 @@ def build(sc: en.Score) -> None:
             for j, pitch in enumerate([72, 76, 79, 84, 88, 91, 96, 100]):
                 sc.note(2, pitch, t + 2.0 + j * 1.6, 1.35, 88 + j * 3, jt=0, jv=0)
             sc.cc(2, 0, 1, t + 18.0)
+            switch(sc, 2, prog, t + 18.0)  # the program change applies the bank
             en.cc_curve(sc, 2, 1, [(t + 18, 0), (t + 23, 127), (t + 27, 40)], step=0.5)
             pulse_chords(sc, 2, organ_chords, t + 18.0, 2, 88, span=4.0, gate=0.90)
             sc.cc(2, 0, 0, t + 27.5)
+            switch(sc, 2, prog, t + 27.5)
             continue
         en.cc_curve(sc, 2, 1, [(t, 0), (t + 8, 127), (t + 22, 30)], step=0.5)
         en.cc_curve(sc, 2, 11, [(t, 48), (t + 12, 115), (t + 27, 70)], step=1.0)

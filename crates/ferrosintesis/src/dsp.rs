@@ -551,6 +551,14 @@ impl Biquad {
         self.a2 = fresh.a2;
     }
 
+    /// Mix the dry signal back in: 1 leaves the filter alone, 0 makes it pass
+    /// its input. Call it after a retune.
+    pub fn blend_dry(&mut self, mix: f32) {
+        self.b0 = self.b0 * mix + (1.0 - mix);
+        self.b1 = self.b1 * mix + self.a1 * (1.0 - mix);
+        self.b2 = self.b2 * mix + self.a2 * (1.0 - mix);
+    }
+
     /// Lift everything well above `freq` by `gain_db` (0 changes nothing).
     pub fn high_shelf(freq: f32, gain_db: f32, sr: f32) -> Self {
         let a = 10f32.powf(gain_db / 40.0);

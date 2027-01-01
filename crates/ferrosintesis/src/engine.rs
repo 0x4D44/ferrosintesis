@@ -49,13 +49,14 @@ const ORGAN_SWELL_GAMMA: f32 = 1.6;
 // CC74 brightness, on the channel's dry path ahead of the bus sends, so it
 // colours the reverb and echo too. It is relative to the instrument (MIDI 1.0
 // detailed specification, Sound Controllers): 64 changes nothing. 0..64 maps
-// exponentially to a resonant 2-pole lowpass at WAH_MIN_HZ..WAH_MAX_HZ, and
-// 64..127 lifts everything above BRIGHT_HZ by 0..BRIGHT_MAX_DB.
+// exponentially to a 2-pole lowpass at WAH_MIN_HZ..WAH_MAX_HZ, and
+// 64..127 lifts everything above BRIGHT_HZ by 0..BRIGHT_MAX_DB. The lowpass
+// has no peak unless CC71 asks for one: a peak makes values below 64 brighter.
 const BRIGHT_HZ: f32 = 3000.0;
 const BRIGHT_MAX_DB: f32 = 9.0;
 const WAH_MIN_HZ: f32 = 300.0;
 const WAH_MAX_HZ: f32 = 12000.0;
-const WAH_Q: f32 = 1.4;
+const WAH_Q: f32 = std::f32::consts::FRAC_1_SQRT_2; // no peak
 const WAH_SLEW_S: f32 = 0.02; // cutoff smoothing so a CC74 LFO doesn't zipper
 
 // CC71 resonance: Q of the CC74 filter, 0..127 exponential. A channel that
@@ -1602,6 +1603,7 @@ struct Strip {
     vib_mult: f32, // this block's CC1 vibrato factor, for composition
     res: f32,      // CC71 resonance: current filter Q, slewed
     res_target: f32,
+    res_authored: bool, // CC71 sent: the lowpass stays, with that Q
     expr_target: f32,
     expr: f32,
     // CC11 has been authored at least once (opt-in / authored-channel
@@ -1653,7 +1655,8 @@ struct Strip {
     // second wah instance for channel 9's stereo drum pair (D9 strip
     // parity: an authored ch-9 CC74/71 keeps filtering the whole kit)
     wah_r: Option<Biquad>,
-    cutoff: f32, // current wah cutoff Hz, slewed toward cutoff_target
+    wah_mix: f32, // 1 = filtered; fades to 0 at CC74 64, then the filters go
+    cutoff: f32,  // current wah cutoff Hz, slewed toward cutoff_target
     cutoff_target: f32,
     // CC74 above 64: the dry, legacy, cathedral and ch-9 right-hand paths.
     shelves: Option<[Biquad; 4]>,
@@ -1664,6 +1667,18 @@ struct Strip {
 }
 
 impl Strip {
+    /// Put the CC74/71 lowpass into every path this channel has, starting fully open.
+    fn insert_wah(&mut self, ch: u8, sr: f32) {
+        let open = Biquad::lowpass(WAH_MAX_HZ, WAH_Q, sr);
+        self.wah = Some(open);
+        self.wah_legacy = Some(open);
+        self.wah_cathedral = Some(open);
+        self.wah_r = (ch == 9).then_some(open);
+        self.wah_mix = 1.0;
+        self.cutoff = WAH_MAX_HZ;
+        self.res = WAH_Q;
+    }
+
     /// The channel's pitch multiplier, after the wheel, its range or a tuning changed.
     fn retune(&mut self) -> f32 {
         let semitones = self.bend_wheel * (self.bend_range * 0.5) + self.coarse;
@@ -1751,6 +1766,7 @@ impl Strip {
             vib_mult: 1.0,
             res: WAH_Q,
             res_target: WAH_Q,
+            res_authored: false,
             expr_target: 1.0,
             expr: 1.0,
             expr_authored: false,
@@ -1782,6 +1798,7 @@ impl Strip {
             wah_legacy: None,
             wah_cathedral: None,
             wah_r: None,
+            wah_mix: 1.0,
             cutoff: WAH_MAX_HZ,
             cutoff_target: WAH_MAX_HZ,
             shelves: None,
@@ -3189,13 +3206,9 @@ impl EngineCore {
             }
             71 => {
                 s.res_target = RES_MIN_Q * (RES_MAX_Q / RES_MIN_Q).powf(v);
+                s.res_authored = true;
                 if s.wah.is_none() {
-                    s.wah = Some(Biquad::lowpass(WAH_MAX_HZ, WAH_Q, sr));
-                    s.wah_legacy = Some(Biquad::lowpass(WAH_MAX_HZ, WAH_Q, sr));
-                    s.wah_cathedral = Some(Biquad::lowpass(WAH_MAX_HZ, WAH_Q, sr));
-                    if ch == 9 {
-                        s.wah_r = Some(Biquad::lowpass(WAH_MAX_HZ, WAH_Q, sr));
-                    }
+                    s.insert_wah(ch, sr);
                 }
             }
             74 => {
@@ -3206,12 +3219,7 @@ impl EngineCore {
                     s.shelves = Some([Biquad::high_shelf(BRIGHT_HZ, 0.0, sr); 4]);
                 }
                 if val < 64 && s.wah.is_none() {
-                    s.wah = Some(Biquad::lowpass(WAH_MAX_HZ, WAH_Q, sr));
-                    s.wah_legacy = Some(Biquad::lowpass(WAH_MAX_HZ, WAH_Q, sr));
-                    s.wah_cathedral = Some(Biquad::lowpass(WAH_MAX_HZ, WAH_Q, sr));
-                    if ch == 9 {
-                        s.wah_r = Some(Biquad::lowpass(WAH_MAX_HZ, WAH_Q, sr));
-                    }
+                    s.insert_wah(ch, sr);
                 }
             }
             84 => s.porta_control = Some(val), // portamento control: one-shot glide source key
@@ -3963,10 +3971,22 @@ impl EngineCore {
                 }
                 drive.process(&mut buf[..n]);
             }
+            if strip.wah.is_some() {
+                let neutral = !strip.res_authored && strip.cutoff_target >= WAH_MAX_HZ;
+                let mix_target = if neutral { 0.0 } else { 1.0 };
+                strip.wah_mix += self.wah_smooth * (mix_target - strip.wah_mix);
+                if neutral && strip.wah_mix < 1e-4 {
+                    strip.wah = None;
+                    strip.wah_legacy = None;
+                    strip.wah_cathedral = None;
+                    strip.wah_r = None;
+                }
+            }
             if let Some(wah) = &mut strip.wah {
                 strip.cutoff += self.wah_smooth * (strip.cutoff_target - strip.cutoff);
                 strip.res += self.wah_smooth * (strip.res_target - strip.res);
                 wah.retune_lowpass(strip.cutoff, strip.res, sr);
+                wah.blend_dry(strip.wah_mix);
                 if ci != 9 {
                     for x in buf[..n].iter_mut() {
                         *x = wah.process(*x);
@@ -3975,15 +3995,21 @@ impl EngineCore {
             }
             if let Some(wah) = &mut strip.wah_legacy {
                 wah.retune_lowpass(strip.cutoff, strip.res, sr);
+                wah.blend_dry(strip.wah_mix);
                 for x in legacy[..n].iter_mut() {
                     *x = wah.process(*x);
                 }
             }
             if let Some(wah) = &mut strip.wah_cathedral {
                 wah.retune_lowpass(strip.cutoff, strip.res, sr);
+                wah.blend_dry(strip.wah_mix);
                 for x in cathedral[..n].iter_mut() {
                     *x = wah.process(*x);
                 }
+            }
+            if strip.bright_target == 0.0 && strip.bright < 1e-3 {
+                strip.shelves = None;
+                strip.bright = 0.0;
             }
             if let Some(shelves) = &mut strip.shelves {
                 strip.bright += self.wah_smooth * (strip.bright_target - strip.bright);
@@ -4166,6 +4192,7 @@ impl EngineCore {
         }
         if let Some(wr) = &mut s9.wah_r {
             wr.retune_lowpass(s9.cutoff, s9.res, sr);
+            wr.blend_dry(s9.wah_mix);
             for x in self.drum_r[..n].iter_mut() {
                 *x = wr.process(*x);
             }
@@ -11524,6 +11551,74 @@ mod tests {
             f_bright > 2.0 * f_open,
             "no brightening: bright {f_bright} vs open {f_open}"
         );
+    }
+
+    /// Notes at 1 s after a run of CC74 values, 0.1 s apart from the start.
+    fn render_after_cc74(drums: bool, values: &[u8]) -> Vec<f32> {
+        let ch = if drums { 9 } else { 0 };
+        let mut events = vec![(
+            0.0,
+            EvKind::Prog {
+                ch,
+                prog: if drums { 0 } else { 48 },
+            },
+        )];
+        for (i, &val) in values.iter().enumerate() {
+            events.push((0.1 * i as f64, EvKind::Cc { ch, num: 74, val }));
+        }
+        for key in if drums { [36, 38, 42] } else { [48, 60, 67] } {
+            events.push((1.0, EvKind::NoteOn { ch, key, vel: 100 }));
+            events.push((1.5, EvKind::NoteOff { ch, key }));
+        }
+        render(&test_song(events, 2.0), &test_opts(44100.0)).0
+    }
+
+    /// CC74 back at 64 is as if it was never sent, whatever came before
+    /// (MDD-BUG-FLU-09636).
+    #[test]
+    fn cc74_back_at_64_is_neutral() {
+        for drums in [false, true] {
+            let untouched = render_after_cc74(drums, &[]);
+            for values in [
+                &[0u8, 64][..],
+                &[63, 64],
+                &[127, 64],
+                &[127, 0, 64],
+                &[0, 127, 64],
+            ] {
+                let back = render_after_cc74(drums, values);
+                let diff: Vec<f32> = back.iter().zip(&untouched).map(|(a, b)| a - b).collect();
+                assert!(
+                    back == untouched,
+                    "drums {drums}, {values:?}: off by {} of the level",
+                    rms(&diff) / rms(&untouched)
+                );
+            }
+        }
+    }
+
+    /// Every CC74 step down is duller, above all 63 against 64, where the
+    /// lowpass comes in (MDD-BUG-FLU-09636).
+    #[test]
+    fn cc74_steps_are_monotonic() {
+        for drums in [false, true] {
+            let top_share = |val: u8| {
+                let signal = left(&render_after_cc74(drums, &[val]));
+                let steps: Vec<f32> = signal.windows(2).map(|w| w[1] - w[0]).collect();
+                rms(&steps) / rms(&signal)
+            };
+            let shares: Vec<f32> = (28..=68).map(top_share).collect();
+            for (i, pair) in shares.windows(2).enumerate() {
+                assert!(
+                    pair[0] < pair[1],
+                    "drums {drums}: {} gives {}, {} gives {}",
+                    28 + i,
+                    pair[0],
+                    29 + i,
+                    pair[1]
+                );
+            }
+        }
     }
 
     /// A NoteOff under the sustain pedal keeps ringing until CC64 lifts,
